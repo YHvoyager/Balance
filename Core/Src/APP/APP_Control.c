@@ -27,7 +27,7 @@ void APP_Control_Init(void){
     PID_Init(&pid_velocity, 1.0f, 0.0f, 0.0f);
 
 
-    PID_Init(&pid_theta, 10.0f, 0.0f, 0.0f);
+    PID_Init(&pid_theta, 9.0f, 0.0f, 0.0f);
     PID_LimitConfig(&pid_theta, 12.57f, -12.57f); // Θ环的PID控制器输出范围为[-12.57, 12.57]
 
     PID_Init(&pid_theta_dot, 32.0f, 0.0f, 0.0f);
@@ -85,8 +85,8 @@ void APP_Control_Proc(void){
     uint64_t now = micros();
     float deltaT = (now - last_time) * 1e-6f; //单位：秒
 
-    // #1.将外环的设定值SP设置为0，单位：弧度
-    PID_ChangeSp(&pid_theta, 0);
+    // #1.将外环的设定值SP设置为-4.5°（机械零点），单位：弧度
+    PID_ChangeSp(&pid_theta, -3.8f * 0.0174533f);
 
     // #2.读取传感器数据
     float theta = APP_MPU6050_GetPitch() * 0.0174533f; //单位：弧度
