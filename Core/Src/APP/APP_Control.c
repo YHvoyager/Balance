@@ -20,11 +20,22 @@ static const float rw = 0.024f; //平衡车轮胎半径,单位：m
 
 static uint8_t ctrl_prev_en = 0;    
 
+static float target_turn_diff = 0.0f;  //转弯：左右轮速差,单位：rad/s
+static float target_move_pitch = 0.0f; //前进：平衡点前倾量,单位：度
+
+void APP_Control_SetTurnDiff(float diff){
+    target_turn_diff = diff;
+}
+
+void APP_Control_SetMovePitch(float deg){
+    target_move_pitch = deg;
+}
+
 //
 // @简介：初始化平衡车控制系统
 // 
 void APP_Control_Init(void){
-    PID_Init(&pid_velocity, 1.0f, 0.0f, 0.0f);
+    PID_Init(&pid_velocity, 10.0f, 0.0f, 0.0f);
 
 
     PID_Init(&pid_theta, 9.0f, 0.0f, 0.0f);
@@ -61,6 +72,15 @@ void APP_Control_GetTelemetry(APP_ControlTelemetry *telemetry){
 void APP_Control_Proc(void){
     PERIODIC(5);  //控制程序5ms执行一次
 
+    // #0.传感器快照：与电机是否使能无关，永远更新。
+    //    必须放在使能判断之前，否则熄火时 telemetry 一直保持上次的值，
+    //    VOFA 上是一条死线，看起来就像"不使能就不回传数据"。
+    float theta = APP_MPU6050_GetPitch() * 0.0174533f; //单位：弧度
+    float theta_dot = (APP_MPU6050_GetGy() - APP_MPU6050_GetGyBias()) * 0.0174533f; //单位：弧度/秒
+
+    control_telemetry.pitch_deg = theta * 57.29578f;
+    control_telemetry.gyro_dps  = theta_dot * 57.29578f;
+
     uint8_t en = APP_Motor_IsEnabled();
 
     if (!en) {                       // 关机：清零，绝不累积 
@@ -70,6 +90,10 @@ void APP_Control_Proc(void){
         PID_Reset(&pid_theta_dot);
         APP_Motor_SetOmega_L(0.0f);
         APP_Motor_SetOmega_R(0.0f);
+        // 熄火时这几个量物理上就是 0，别让上位机看到上回跑车留下的残值
+        control_telemetry.theta_dot_ref     = 0.0f;
+        control_telemetry.theta_dot_dot_ref = 0.0f;
+        control_telemetry.omega_ref         = 0.0f;
         ctrl_prev_en = 0;
         return;
     }
@@ -78,6 +102,9 @@ void APP_Control_Proc(void){
         last_time = micros();
         PID_Reset(&pid_theta);
         PID_Reset(&pid_theta_dot);
+        control_telemetry.theta_dot_ref     = 0.0f;
+        control_telemetry.theta_dot_dot_ref = 0.0f;
+        control_telemetry.omega_ref         = 0.0f;
         ctrl_prev_en = 1;
         return;
     }
@@ -85,20 +112,19 @@ void APP_Control_Proc(void){
     uint64_t now = micros();
     float deltaT = (now - last_time) * 1e-6f; //单位：秒
 
-    // #1.将外环的设定值SP设置为-4.5°（机械零点），单位：弧度
-    PID_ChangeSp(&pid_theta, -3.8f * 0.0174533f);
+    // #1.平衡点 = 机械零点(-3.8°) + 前进指令的前倾量，单位：弧度
+    PID_ChangeSp(&pid_theta, (-3.8f + target_move_pitch) * 0.0174533f);
 
-    // #2.读取传感器数据
-    float theta = APP_MPU6050_GetPitch() * 0.0174533f; //单位：弧度
+    // #2.倒下检测
     float temp = theta * 57.29578f; //转换为角度
-    if (qcos(temp) < 0.5f ) {                // |θ| > 72°，已经倒了
+    if (qcos(temp) < 0.5f ) {                // qcos(60°)=0.5，即 |θ| > 60°
     omega_ref = 0.0f;
     APP_Motor_Cmd(0);                               // 直接断电，别挣扎
+    control_telemetry.theta_dot_ref     = 0.0f;
+    control_telemetry.theta_dot_dot_ref = 0.0f;
+    control_telemetry.omega_ref         = 0.0f;
     return;
     }
-
-
-    float theta_dot = (APP_MPU6050_GetGy() - APP_MPU6050_GetGyBias()) * 0.0174533f; //单位：弧度/秒
 
     // #3.计算外环PID输出
     float theta_dot_ref = PID_Compute(&pid_theta, theta);
@@ -117,12 +143,11 @@ void APP_Control_Proc(void){
     omega_ref += 1.0f / rw * x_dot_dot_ref * deltaT; //单位：rad/s
     
 
-    // #9.设置电机转速
-    APP_Motor_SetOmega_L(omega_ref);
-    APP_Motor_SetOmega_R(omega_ref);
+    // #9.设置电机转速（直立基准 ± 转向差速）
+    //    差速是开环量：指令 0 时 target_turn_diff 就是 0，车不会自己转
+    APP_Motor_SetOmega_L(omega_ref + target_turn_diff);
+    APP_Motor_SetOmega_R(omega_ref - target_turn_diff);
 
-    control_telemetry.pitch_deg = theta * 57.29578f;
-    control_telemetry.gyro_dps = theta_dot * 57.29578f;
     control_telemetry.theta_dot_ref = theta_dot_ref;
     control_telemetry.theta_dot_dot_ref = theta_dot_dot_ref;
     control_telemetry.omega_ref = omega_ref;
