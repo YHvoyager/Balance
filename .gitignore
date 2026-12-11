@@ -1,3 +1,18 @@
 build
 mx.scratch
 !.settings
+
+# 本机实验快照（整份工程副本，不入库）
+/test/
+
+# 历史残留备份
+*.bak
+*.bak_*
+*.su
+
+# PlatformIO 构建产物（ESP-01S 固件）
+app/**/.pio/
+.pio/
+
+# 工具缓存
+.workbuddy/
