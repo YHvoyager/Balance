@@ -1,0 +1,501 @@
+diff --git a/Core/Inc/APP/APP_Control.h b/Core/Inc/APP/APP_Control.h
+index 39ab8bb..67799f8 100644
+--- a/Core/Inc/APP/APP_Control.h
++++ b/Core/Inc/APP/APP_Control.h
+@@ -11,6 +11,8 @@ typedef struct {
+     float omega_ref;          // 轮速设定值，rad/s
+     float pitch_acc_deg;      // 加速度计单独解算的 pitch，单位°
+     float gyro_bias_dps;      // 当前使用的陀螺零偏，单位°/s
++    float vel_ref_mps;        // ★ 速度环设定值（斜坡限制后），单位 m/s
++    float vel_fb_mps;         // ★ 速度环反馈值（两轮平均），单位 m/s
+     uint8_t motor_en;         // 0 = 电机未使能
+ } APP_ControlTelemetry;
+ 
+@@ -18,6 +20,12 @@ void APP_Control_Init(void);
+ void APP_Control_Proc(void);
+ void APP_Control_SetAnglePID(float kp, float ki, float kd);
+ void APP_Control_SetRatePID(float kp, float ki, float kd);
++void APP_Control_SetVelocityPID(float kp, float ki, float kd);   // ★ 速度环在线整定
+ void APP_Control_GetTelemetry(APP_ControlTelemetry *telemetry);
+ 
++/* ★ 遥控接口：speed/turn 均为 -100~+100
++ *   speed 正=前进 负=后退 0=停；turn 正=左转 负=右转
++ *   400ms 收不到新指令会自动把目标速度归零（在 APP_Control_Proc 里做） */
++void APP_Control_SetRemote(int16_t speed, int16_t turn);
++
+ #endif /* APP_CONTROL_H */
+diff --git a/Core/Inc/APP/APP_RemotePID.h b/Core/Inc/APP/APP_RemotePID.h
+index dc429b9..59b5742 100644
+--- a/Core/Inc/APP/APP_RemotePID.h
++++ b/Core/Inc/APP/APP_RemotePID.h
+@@ -5,7 +5,10 @@
+ extern "C" {
+ #endif
+ 
+-/* Commands: A/G/L/R kp=... ki=... kd=... for angle, gyro rate, left/right speed. */
++/* 串口命令（每行以 '\n' 结尾）：
++ *   摇杆帧   "(10,-30)"  —— 速度 -100~100，转向 -100~100（手机 APP 用）
++ *   整定帧   "A/G/V/L/R kp=... ki=... kd=..."
++ *            A=角度环  G=角速度环  V=速度环  L=左轮速环  R=右轮速环 */
+ void APP_RemotePID_Init(void);
+ void APP_RemotePID_Proc(void);
+ 
+diff --git a/Core/Inc/APP/Vofa.h b/Core/Inc/APP/Vofa.h
+index 6e3194f..39465f3 100644
+--- a/Core/Inc/APP/Vofa.h
++++ b/Core/Inc/APP/Vofa.h
+@@ -31,11 +31,13 @@ extern "C" {
+ /* ---------------------------------------------------------------------------
+  * 容量配置
+  *   VOFA_LINE_MAX   : 一行最多多少字节（不含结尾补的 '\0'）
+- *                     FireWater 6 通道、3 位小数约 56 字节，64 够用
++ *                     12 通道、2 位小数约 90 字节，96 会刚好卡在边界上
++ *                     （超出时 Vofa_SendAsync 会静默丢掉尾部通道！），
++ *                     加了速度环的 2 个通道后放宽到 128
+  *   VOFA_QUEUE_LINES: 行队列深度（主循环来不及取时最多攒几行）
+- *                     4 行 x 64 字节 = 256 字节 RAM
++ *                     4 行 x 128 字节 = 512 字节 RAM
+  * ------------------------------------------------------------------------ */
+-#define VOFA_LINE_MAX      96u
++#define VOFA_LINE_MAX      128u
+ #define VOFA_QUEUE_LINES   4u
+ 
+ /* ---------------------------------------------------------------------------
+diff --git a/Core/Src/APP/APP_Control.c b/Core/Src/APP/APP_Control.c
+index 8cc63d3..6285cfa 100644
+--- a/Core/Src/APP/APP_Control.c
++++ b/Core/Src/APP/APP_Control.c
+@@ -19,23 +19,97 @@ static const float lp = 0.100f; //平衡车轮胎中心到MPU6050中心的距离
+ static const float g = 9.8f; //重力加速度,单位：m/s^2
+ static const float rw = 0.024f; //平衡车轮胎半径,单位：m
+ 
+-static uint8_t ctrl_prev_en = 0;    
++static uint8_t ctrl_prev_en = 0;
++
++/* ===========================================================================
++ * 速度环 / 遥控参数（★ 调车只改这一段宏，别去动下面的控制骨架）
++ *
++ *   单位换算的由来（改参数前请先看懂这三行，不然会瞎调）：
++ *     摇杆 100  →  VEL_STICK_MAX_MPS 米/秒
++ *     轮速 m/s  =  角速度 rad/s × rw(0.024m)
++ *     1 m/s     ≈  41.7 rad/s 轮子角速度
++ *
++ *   为什么速度环的 kp 只有 0.1 这个量级，而角度环 kp 是 10：
++ *     两者的"被控量"单位不同。角度环：误差[rad] → 输出[rad/s]，kp 无量纲；
++ *     速度环：误差[m/s] → 输出[rad] 倾角。车上有个物理关系
++ *        加速度 a ≈ g·δθ   （δθ 是倾角偏置）
++ *     即"给 1° 倾角 ≈ 得到 0.17 m/s² 的加速度"。
++ *     所以速度环的 kp 本质是 "用多少度倾角去换 1 m/s 的速度误差"，
++ *     kp=0.10 相当于 0.1 rad ≈ 5.7°/ (1m/s)。数字小是单位造成的，不是太小。
++ * ======================================================================== */
++#define VEL_STICK_MAX_MPS      1.20f   //摇杆 100 对应的最大线速度 m/s
++#define VEL_SLEW_MPS2          2.50f   //目标速度的斜率限制 m/s^2（防摇杆猛推）
++#define VEL_TURN_MAX_RADPS     12.0f   //摇杆 100 对应的单轮差速 rad/s
++#define VEL_STICK_SIGN         (+1.0f) //★ 给 + 摇杆车却往后走 → 改成 -1.0f
++#define VEL_TURN_SIGN          (+1.0f) //★ 左转指令车却右转 → 改成 -1.0f
++#define VEL_REMOTE_TIMEOUT_MS  400u    //多久没收到摇杆数据算失联
++
++static float    vel_ref_cmd  = 0.0f;   //遥控给的目标速度（未斜坡）m/s
++static float    vel_ref_ramp = 0.0f;   //斜坡限制后的目标速度 m/s
++static float    turn_ref     = 0.0f;   //转向差速 rad/s，叠加在左右轮速上
++static uint32_t remote_tick  = 0;      //最后一次收到摇杆数据的时间
++static uint8_t  remote_live  = 0;      //1 = 最近收到过摇杆数据
++
+ 
+ //
+ // @简介：初始化平衡车控制系统
+ // 
+ void APP_Control_Init(void){
+-    PID_Init(&pid_velocity, 1.0f, 0.0f, 0.0f);
+-
++    /* ---- #0 速度环（最外层）-------------------------------------------------
++     * 输入：速度误差，单位 m/s
++     * 输出：倾角偏置，单位 rad —— 它会【叠加】到角度环的设定值上
++     *
++     * kp = 0.10   : 1 m/s 的速度误差 → 0.10 rad(5.7°) 倾角偏置
++     * ki = 0.05   : 积分项，用来吃掉"平衡点偏置"造成的稳态误差
++     * kd = 0      : 编码器测速本身抖动大，再微分只会放大噪声，必须给 0
++     *
++     * ★ 为什么 ki 不能给 0：
++     *   下面 #1 里角度环的平衡点是写死的 -4°，这本身就是个恒定偏置。
++     *   只有 P 的话，车会稳定在一个"永远差一点"的速度上停不下来
++     *   （稳态误差 = 偏置 / kp，实测能到 1 m/s 级别）。积分项负责把这个
++     *   偏置自己消化掉，车才会真的停在 0。
++     *
++     * ★ 限幅 0.14 rad ≈ 8°：
++     *   这是速度环能"顶"出去的最大倾角。给太大 = 允许车用大角度去追速度，
++     *   一推摇杆就会点头；给太小 = 速度上不去、上坡爬不动。
++     */
++    PID_Init(&pid_velocity, 0.10f, 0.05f, 0.0f);
++    PID_LimitConfig(&pid_velocity, 0.1396f, -0.1396f); //±8°
+ 
+     PID_Init(&pid_theta, 10.0f, 0.0f, 0.0f);
+     PID_LimitConfig(&pid_theta, 12.57f, -12.57f); // Θ环的PID控制器输出范围为[-12.57, 12.57]
+ 
+     PID_Init(&pid_theta_dot, 32.0f, 0.0f, 0.0f);
+     PID_LimitConfig(&pid_theta_dot, 60.00f, -60.00f); // Θ'环的PID控制器输出范围为[-60, 60]
++
++    vel_ref_cmd  = 0.0f;
++    vel_ref_ramp = 0.0f;
++    turn_ref     = 0.0f;
++    remote_live  = 0;
+     last_time = micros();
+ }   
+ 
++/* ===========================================================================
++ * @简介：接收遥控指令（手机 APP / 串口调试都走这里）
++ * @参数：speed  前进后退，-100 ~ +100，正=前进，负=后退，0=停
++ * @参数：turn   转向，-100 ~ +100，正=左转，负=右转
++ * @说明：★ 这里只做"存目标值"，真正的斜坡、限幅、失联保护都在
++ *         APP_Control_Proc() 里按 5ms 节拍统一处理 —— 因为中断/串口随时会来，
++ *         在调用者上下文里改控制量会跟控制周期打架。
++ * ======================================================================== */
++void APP_Control_SetRemote(int16_t speed, int16_t turn){
++    if (speed >  100) speed =  100;
++    if (speed < -100) speed = -100;
++    if (turn  >  100) turn  =  100;
++    if (turn  < -100) turn  = -100;
++
++    vel_ref_cmd = (float)speed * (VEL_STICK_MAX_MPS / 100.0f) * VEL_STICK_SIGN;
++    turn_ref    = (float)turn  * (VEL_TURN_MAX_RADPS / 100.0f) * VEL_TURN_SIGN;
++
++    remote_tick = HAL_GetTick();
++    remote_live = 1;
++}
++
+ void APP_Control_SetAnglePID(float kp, float ki, float kd){
+     pid_theta.kp = kp;
+     pid_theta.ki = ki;
+@@ -50,6 +124,17 @@ void APP_Control_SetRatePID(float kp, float ki, float kd){
+     PID_Reset(&pid_theta_dot);
+ }
+ 
++/* 速度环在线整定（串口发 "V kp=0.1 ki=0.05 kd=0"）
++   ★ 改完顺手把积分和斜坡清掉：不清的话旧的积分值还留着，
++     换算成新 kp 之后会突然顶出一个大倾角。 */
++void APP_Control_SetVelocityPID(float kp, float ki, float kd){
++    pid_velocity.kp = kp;
++    pid_velocity.ki = ki;
++    pid_velocity.kd = kd;
++    PID_Reset(&pid_velocity);
++    vel_ref_ramp = 0.0f;
++}
++
+ void APP_Control_GetTelemetry(APP_ControlTelemetry *telemetry){
+     if (telemetry != 0) {
+         *telemetry = control_telemetry;
+@@ -78,9 +163,22 @@ void APP_Control_Proc(void){
+     uint8_t en = APP_Motor_IsEnabled();
+     control_telemetry.motor_en = en;
+ 
++    // ================= 遥控失联保护 =================
++    // ★ 超过 400ms 没收到摇杆数据，就当成"松手"：目标速度归零。
++    //   注意是"归零"不是"急停" —— 归零后下面还有斜率限制，车会平滑停住；
++    //   直接切 0 或者直接断电，车会因为惯性前扑。
++    //   放在使能判断之前：断电状态也要清，否则下次上电会带着上次的残值冲出去。
++    if (remote_live && (HAL_GetTick() - remote_tick > VEL_REMOTE_TIMEOUT_MS)) {
++        remote_live  = 0;
++        vel_ref_cmd  = 0.0f;
++        turn_ref     = 0.0f;
++    }
++
+     if (!en) {                       // 关机：清零，绝不累积
+         omega_ref = 0.0f;
+         last_time = micros();
++        vel_ref_ramp = 0.0f;         // ★ 速度环的积分/斜坡一起清，避免关机后残留
++        PID_Reset(&pid_velocity);
+         PID_Reset(&pid_theta);
+         PID_Reset(&pid_theta_dot);
+         APP_Motor_SetOmega_L(0.0f);
+@@ -90,6 +188,8 @@ void APP_Control_Proc(void){
+         control_telemetry.theta_dot_ref      = 0.0f;
+         control_telemetry.theta_dot_dot_ref  = 0.0f;
+         control_telemetry.omega_ref          = 0.0f;
++        control_telemetry.vel_ref_mps        = 0.0f;
++        control_telemetry.vel_fb_mps         = 0.0f;
+ 
+         ctrl_prev_en = 0;
+         return;
+@@ -97,11 +197,15 @@ void APP_Control_Proc(void){
+     if (!ctrl_prev_en) {             // 使能上升沿：再复位一次，这一拍只复位不输出
+         omega_ref = 0.0f;
+         last_time = micros();
++        vel_ref_ramp = 0.0f;         // ★ 从 0 开始爬坡，绝不继承上次的目标速度
++        PID_Reset(&pid_velocity);
+         PID_Reset(&pid_theta);
+         PID_Reset(&pid_theta_dot);
+         control_telemetry.theta_dot_ref      = 0.0f;
+         control_telemetry.theta_dot_dot_ref  = 0.0f;
+         control_telemetry.omega_ref          = 0.0f;
++        control_telemetry.vel_ref_mps        = 0.0f;
++        control_telemetry.vel_fb_mps         = 0.0f;
+         ctrl_prev_en = 1;
+         return;
+     }
+@@ -109,8 +213,30 @@ void APP_Control_Proc(void){
+     uint64_t now = micros();
+     float deltaT = (now - last_time) * 1e-6f; //单位：秒
+ 
++    // ================= #0.速度环 =================
++    // (a) 目标速度做斜率限制：摇杆一下从 0 推到 100 时，目标速度是 1.2m/s，
++    //     如果不限斜率，倾角会在 5ms 内跳到 +8°，车直接点头前扑。
++    //     按 2.5 m/s^2 算，0→1.2m/s 需要约 0.5 秒爬完，手感刚好。
++    float dv    = vel_ref_cmd - vel_ref_ramp;
++    float dvMax = VEL_SLEW_MPS2 * deltaT;
++    if (dv >  dvMax) dv =  dvMax;
++    if (dv < -dvMax) dv = -dvMax;
++    vel_ref_ramp += dv;
++
++    // (b) 速度反馈：两轮线速度取平均。
++    //     转向的差速（一正一负）在平均里正好抵消，所以转向不会干扰速度环。
++    float omega_fb_l = EncoderGetSpeed_L();
++    float omega_fb_r = EncoderGetSpeed_R();
++    float vel_fb = (omega_fb_l + omega_fb_r) * 0.5f * rw; //单位：m/s
++
++    // (c) 速度环输出 = 倾角偏置
++    PID_ChangeSp(&pid_velocity, vel_ref_ramp);
++    float theta_offset = PID_Compute(&pid_velocity, vel_fb);
++
+     // #1.将外环的机械平衡目标设为-4.0°，PID内部使用弧度
+-    PID_ChangeSp(&pid_theta, -4.0f * 0.0174533f);
++    //    ★ 速度环的修正就加在这里：要往前跑 → 多给一点前倾角。
++    //      这一行是整个速度环唯一的"接入点"，骨架没有动。
++    PID_ChangeSp(&pid_theta, -4.0f * 0.0174533f + theta_offset);
+ 
+     // #2.倒下检测（theta 已经是弧度；原来这里把角度值喂给 qcos() 是单位错误）
+     if (fabsf(theta_deg) > 72.0f) {          // |θ| > 72°，已经倒了
+@@ -139,12 +265,17 @@ void APP_Control_Proc(void){
+     omega_ref += 1.0f / rw * x_dot_dot_ref * deltaT; //单位：rad/s
+ 
+     // #9.设置电机转速
+-    APP_Motor_SetOmega_L(omega_ref);
+-    APP_Motor_SetOmega_R(omega_ref);
++    //    ★ 转向就是"差速"：左右轮速一个加一个减，净加速度为 0，
++    //      所以转向不会把车推翻，只改变车头朝向。
++    //      左转 = 右轮快、左轮慢；如果实测反了，把 VEL_TURN_SIGN 改成 -1。
++    APP_Motor_SetOmega_L(omega_ref - turn_ref);
++    APP_Motor_SetOmega_R(omega_ref + turn_ref);
+ 
+     control_telemetry.theta_dot_ref     = theta_dot_ref;
+     control_telemetry.theta_dot_dot_ref = theta_dot_dot_ref;
+     control_telemetry.omega_ref         = omega_ref;
++    control_telemetry.vel_ref_mps       = vel_ref_ramp;
++    control_telemetry.vel_fb_mps        = vel_fb;
+ 
+     last_time = now;
+ }
+diff --git a/Core/Src/APP/APP_RemotePID.c b/Core/Src/APP/APP_RemotePID.c
+index eb22f66..2ca46a8 100644
+--- a/Core/Src/APP/APP_RemotePID.c
++++ b/Core/Src/APP/APP_RemotePID.c
+@@ -5,6 +5,135 @@
+ #include "ESP01S.h"
+ #include "Vofa.h"
+ 
++/* ===========================================================================
++ * 串口上现在跑两类帧，用同一套"按 '\n' 分行"的机制收：
++ *
++ *   ① 摇杆帧（手机 APP 用）      "(10,-30)\n"
++ *        第 1 个数 = 速度      -100 ~ +100，正=前进 负=后退 0=停
++ *        第 2 个数 = 转向速度  -100 ~ +100，正=左转 负=右转
++ *      括号、空格都可以省略，写成 "10,-30" 也认。
++ *      ★ 中文输入法打出来的全角 （ ， ） ０-９ 也会被归一化成 ASCII，
++ *        因为手敲测试时十有八九会打出全角逗号，然后怀疑"固件没收到"。
++ *
++ *   ② PID 在线整定帧（VOFA+ / 串口助手用）  "A kp=10 ki=0 kd=0\n"
++ *        首字母 A/G/L/R 分别对应 角度环 / 角速度环 / 左轮速环 / 右轮速环
++ *
++ * 两类帧靠"首字符是不是数字或左括号"区分，互不干扰：
++ *   PID 帧以字母开头，摇杆帧以 '(' '[' 或数字开头。
++ * ======================================================================== */
++
++/* 一行命令最长接受多少字节。摇杆帧不到 20 字节，PID 帧约 32 字节，64 足够。
++   ★ 别和 VOFA_LINE_MAX(128) 对齐：这是栈上的缓冲，main 的栈只有 1KB。 */
++#define REMOTE_LINE_BUF   64u
++
++/* ---------------------------------------------------------------------------
++ * 全角 → 半角归一化
++ *   全角字符在 UTF-8 里是三字节：EF BC xx
++ *     EF BC 88 = （    EF BC 89 = ）    EF BC 8C = ，
++ *     EF BC 90~99 = ０~９
++ *   其它非 ASCII 字节整段丢掉（不影响后面的数字）。
++ *   顺手把空格和制表符吃掉 —— 解析器就不必到处跳过空白了。
++ * ------------------------------------------------------------------------ */
++static void remote_normalize(const char *in, char *out, uint16_t out_max)
++{
++    uint16_t i = 0;
++    uint16_t o = 0;
++
++    if (out == 0 || out_max < 2u) return;
++
++    while (in[i] != '\0' && o < (uint16_t)(out_max - 1u)) {
++        uint8_t c = (uint8_t)in[i];
++
++        if (c < 0x80u) {
++            if (c != ' ' && c != '\t') out[o++] = (char)c;
++            i++;
++            continue;
++        }
++
++        /* 三字节全角字符：必须先确认后两个字节存在，否则会读到字符串结尾之外 */
++        if (c == 0xEFu && (uint8_t)in[i + 1] == 0xBCu && (uint8_t)in[i + 2] != 0u) {
++            uint8_t t = (uint8_t)in[i + 2];
++
++            if      (t == 0x88u) out[o++] = '(';                                  /* （ */
++            else if (t == 0x89u) out[o++] = ')';                                  /* ） */
++            else if (t == 0x8Cu) out[o++] = ',';                                  /* ， */
++            else if (t == 0x8Du) out[o++] = ',';                                  /* ； */
++            else if (t >= 0x90u && t <= 0x99u) out[o++] = (char)('0' + (t - 0x90u)); /* ０~９ */
++            /* 其它全角符号（：、。…）直接丢掉 */
++
++            i = (uint16_t)(i + 3u);
++            continue;
++        }
++
++        i++;   /* 不是全角区段的多字节字符，逐字节跳过即可 */
++    }
++
++    out[o] = '\0';
++}
++
++/* ---------------------------------------------------------------------------
++ * 极简 atoi：只认 [+-]?digits，不用 sscanf
++ *   （newlib-nano 的 scanf 为了浮点会静默失败，这里干脆一个 sscanf 都不用）
++ *   返回解析结束的位置；没读到数字返回 0。
++ * ------------------------------------------------------------------------ */
++static const char *remote_atoi(const char *s, int32_t *out)
++{
++    int32_t sign = 1;
++    int32_t v    = 0;
++    uint8_t any  = 0;
++
++    if (s == 0 || out == 0) return 0;
++
++    if (*s == '-')      { sign = -1; s++; }
++    else if (*s == '+') { s++; }
++
++    while (*s >= '0' && *s <= '9') {
++        if (v < 100000) v = v * 10 + (int32_t)(*s - '0');   /* 防溢出，脏数据不炸 */
++        s++;
++        any = 1;
++    }
++
++    if (!any) return 0;
++
++    *out = sign * v;
++    return s;
++}
++
++/* ---------------------------------------------------------------------------
++ * 解析摇杆帧："(10,-30)" / "10,-30" / "[10 -30]" 都认
++ *   成功返回 1，并把两个数限制在 -100~100 之外的情况判为非法（直接丢帧）。
++ *   ★ 严格要求"两个数之后只能是右括号或行尾"，
++ *     这样就不会把 "A kp=1 ki=2" 之类的命令误判成摇杆帧。
++ * ------------------------------------------------------------------------ */
++static uint8_t remote_parse_stick(const char *s, int16_t *speed, int16_t *turn)
++{
++    const char *p = s;
++    int32_t a = 0;
++    int32_t b = 0;
++
++    if (s == 0) return 0;
++
++    while (*p == '(' || *p == '[' || *p == '{') p++;
++
++    p = remote_atoi(p, &a);
++    if (p == 0) return 0;
++
++    while (*p == ',' || *p == ';' || *p == '/' || *p == ':') p++;
++
++    p = remote_atoi(p, &b);
++    if (p == 0) return 0;
++
++    while (*p == ')' || *p == ']' || *p == '}') p++;
++
++    if (*p != '\0') return 0;                       /* 尾巴上还有东西 → 不是摇杆帧 */
++
++    if (a < -100 || a > 100 || b < -100 || b > 100) return 0;
++
++    *speed = (int16_t)a;
++    *turn  = (int16_t)b;
++    return 1;
++}
++
+ void APP_RemotePID_Init(void)
+ {
+   Vofa_Init();
+@@ -13,17 +142,33 @@ void APP_RemotePID_Init(void)
+ 
+ void APP_RemotePID_Proc(void)
+ {
+-  char line[80];
++  char line[REMOTE_LINE_BUF];
++  char norm[REMOTE_LINE_BUF];
+   float kp, ki, kd;
+   char command;
++  int16_t stick_speed;
++  int16_t stick_turn;
+ 
+   while (Vofa_GetLine(line, sizeof(line)) > 0U)
+   {
+-    command = line[0];
+-    if ((command != 'A' && command != 'G' && command != 'L' && command != 'R') ||
+-        !Vofa_GetFloat(line, "kp", &kp) ||
+-        !Vofa_GetFloat(line, "ki", &ki) ||
+-        !Vofa_GetFloat(line, "kd", &kd))
++    /* 先把全角字符归一化，后面两路解析都只看 norm */
++    remote_normalize(line, norm, sizeof(norm));
++    if (norm[0] == '\0') continue;
++
++    /* ---------- ① 摇杆帧 ---------- */
++    if (remote_parse_stick(norm, &stick_speed, &stick_turn))
++    {
++      APP_Control_SetRemote(stick_speed, stick_turn);
++      continue;
++    }
++
++    /* ---------- ② PID 整定帧 ---------- */
++    command = norm[0];
++    if ((command != 'A' && command != 'G' && command != 'V' &&
++         command != 'L' && command != 'R') ||
++        !Vofa_GetFloat(norm, "kp", &kp) ||
++        !Vofa_GetFloat(norm, "ki", &ki) ||
++        !Vofa_GetFloat(norm, "kd", &kd))
+     {
+       continue;
+     }
+@@ -36,6 +181,7 @@ void APP_RemotePID_Proc(void)
+ 
+     if (command == 'A')      APP_Control_SetAnglePID(kp, ki, kd);
+     else if (command == 'G') APP_Control_SetRatePID(kp, ki, kd);
++    else if (command == 'V') APP_Control_SetVelocityPID(kp, ki, kd);   /* ★ 新增：速度环 */
+     else if (command == 'L') APP_PID_SetLeft(kp, ki, kd);
+     else                     APP_PID_SetRight(kp, ki, kd);
+   }
+diff --git a/Core/Src/main.c b/Core/Src/main.c
+index a4a5556..ce17503 100644
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -79,7 +79,7 @@ static void SendData_Proc(void)
+   // ★ 电机未使能时也照常发送：MPU 的姿态/角速度/零偏永远是最新的，
+   //   标定和查漂移的时候不需要按 key1 上电（原来 telemetry 只在使能分支里更新，
+   //   没使能时发出去的是全 0，看起来像"没有 MPU 数据"）。
+-  float data[10] = {
++  float data[12] = {
+     control.pitch_deg,          // 0 融合 pitch（°）
+     control.gyro_dps,           // 1 去零偏陀螺（°/s）
+     control.theta_dot_ref,      // 2 内环设定值
+@@ -89,9 +89,11 @@ static void SendData_Proc(void)
+     EncoderGetSpeed_R(),        // 6 右轮 rad/s
+     control.pitch_acc_deg,      // 7 加速度计单独解算的 pitch（°）
+     control.gyro_bias_dps,      // 8 当前陀螺零偏（°/s）
+-    (float)control.motor_en     // 9 电机使能状态
++    (float)control.motor_en,    // 9 电机使能状态
++    control.vel_ref_mps,        // 10 ★ 速度环设定值 m/s
++    control.vel_fb_mps          // 11 ★ 速度环反馈值 m/s（调速度环就看 10/11 这俩）
+   };
+-  (void)Vofa_SendAsync("bal", data, 10, 2);
++  (void)Vofa_SendAsync("bal", data, 12, 2);
+ }
+ 
+ /* USER CODE END PV */
